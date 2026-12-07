@@ -21,7 +21,7 @@ active_classes = classes[:10]
 label_to_id = {cls: i for i, cls in enumerate(classes)}
 
 #MAX_PER_JSON = 30 for a fast dry run
-MAX_PER_JSON = 30
+MAX_PER_JSON = None
 MAX_NO_GESTURE = 2000  #resting hands balanced with active classes
 
 json_file_names = [os.path.join(folder, subfolder1, f"{cls}.json") for cls in active_classes]
