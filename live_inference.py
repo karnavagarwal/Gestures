@@ -4,14 +4,16 @@ import time
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 from load_hand_landmarker import model_path
-import ctypes
 import numpy as np
-from filters import OneEuroFilter
 import torch
 import torch.nn as nn
 import os
 from model import GestureMLP
 from normalizer import wrist_normalizer
+from state_machine import logic
+from action import ActionController
+
+dr = False
 
 path = os.path.join("models", "model.pt")
 device = torch.device("cpu") #intentionally not going for gpu(moving a 60 float tensor to gpu is expected to be slower here)
@@ -24,82 +26,53 @@ model = GestureMLP(inp_dim, num_classes, dropout)
 model.load_state_dict(model_data["model_state_dict"])
 model.eval()
 
+sm = logic(threshold=0.85)
+gesture_mapping = {
+    "one": "cont",
+    "ok": "disc",
+    "peace": "disc",
+    "like": "cont",
+    "dislike": "cont",
+    "fist": "disc",
+    "four": "disc",
+    "three": "disc",
+    "call": "disc",
+    "rock": "disc",
+    "no_gesture": "disc"
+}
 
-#ctypes.windll.user32.SetProcessDPIAware() #DPI Awareness
-ctypes.windll.shcore.SetProcessDpiAwareness(2) #DPI Awareness
-width = ctypes.windll.user32.GetSystemMetrics(0)
-height = ctypes.windll.user32.GetSystemMetrics(1)
-#limits for bounding box for cursor pointer
-x_min = 0.2
-x_max = 0.8
-y_min = 0.1
-y_max = 0.75
+ac = ActionController(dry_run = dr)
 
 #aliases
 BaseOptions = mp.tasks.BaseOptions
 HandLandmarker = vision.HandLandmarker
 HandLandmarkerOptions = vision.HandLandmarkerOptions
 VisionRunningMode = vision.RunningMode
-OEF = OneEuroFilter(min_cutoff=0.3, beta=0.006)
-last_sent_pos = None
-gesture_count = 0
-candidate_gesture = None
 
 def on_result(result, output_image: mp.Image, timestamp_ms: int):
-    global last_sent_pos
-    global gesture_count
-    global candidate_gesture
-    if result.hand_landmarks and result.hand_world_landmarks:
-        #just tracking a single hand
-        world_hand = result.hand_world_landmarks[0]
-        world_hand = wrist_normalizer(world_hand)
-        if np.all(world_hand == 0):
-            gesture_count = 0
-            candidate_gesture = None
-            print(class_names[10])
-            return
-        world_hand = torch.tensor(world_hand, dtype = torch.float32)
-        world_hand = world_hand.unsqueeze(0)
-        with torch.no_grad():
-            logits = model(world_hand)
-            logits = torch.softmax(logits, dim = 1)
-            conf, pred = torch.max(logits, dim = 1)
-            conf = conf.item()
-            pred = pred.item()
-        if conf < 0.85 or class_names[pred] == "no_gesture":
-            gesture_count = 0
-            candidate_gesture = None
-            print(class_names[10])
-        elif class_names[pred] == candidate_gesture:
-            gesture_count += 1
-            if gesture_count >= 6:
-                print(f"gesture: {class_names[pred]} || conf: {conf}")
-        else:
-            candidate_gesture = class_names[pred]
-            gesture_count = 1
-        if 0:
-            point = result.hand_landmarks[0][8]#for tip of the index finger
-            print(f"Index finger coords: {point.x:.3f},{point.y:.3f},{point.z:.3f} || Time at capture: {timestamp_ms}")
-            screen_x = int(point.x * width)
-            screen_y = int(point.y * height)
-            screen_x = np.interp(point.x, [x_min, x_max], [0,width])
-            screen_y = np.interp(point.y, [y_min, y_max], [0, height])
-            screen_x, screen_y = OEF.update(timestamp_ms/1000, [screen_x, screen_y])
-            screen_x = int(screen_x)
-            screen_y = int(screen_y)
-            curr = np.array([screen_x, screen_y], dtype = float)
-            if last_sent_pos is not None:
-                distance = curr - last_sent_pos
-                if np.linalg.norm(distance) < 4:
-                    return
-            ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
-            last_sent_pos = curr
-    else:
-        gesture_count = 0
-        candidate_gesture = None
-        print("no_gesture")
-        last_sent_pos = None
-        OEF.reset()
+    if not result.hand_landmarks or not result.hand_world_landmarks:
+        #action = sm.update("no_gesture", "disc", 0.0, timestamp_ms, output=False)
+        ac.reset_cursor()
+        return
+    world_hand = result.hand_world_landmarks[0]
+    world_hand = wrist_normalizer(world_hand)
+    if np.all(world_hand == 0):
+        #action = sm.update("no_gesture", "disc", 0.0, timestamp_ms, output = False)
+        ac.reset_cursor()
+        return
+    world_hand = torch.tensor(world_hand, dtype = torch.float32)
+    world_hand = world_hand.unsqueeze(0)
+    with torch.no_grad():
+        logits = model(world_hand)
+        logits = torch.softmax(logits, dim = 1)
+        conf, pred = torch.max(logits, dim = 1)
+        conf = conf.item()
+        pred = pred.item()
+    pred_name = class_names[pred]
+    pred_type = gesture_mapping[pred_name]
+    action = sm.update(pred_name, pred_type, conf, timestamp_ms, output = True)
+    ac.execute(action, result.hand_landmarks[0], timestamp_ms, is_paused = sm.hold)
+
 
 options = HandLandmarkerOptions(
         base_options = BaseOptions(model_asset_path = model_path),
@@ -128,8 +101,8 @@ with HandLandmarker.create_from_options(options) as landmarker:
         last_ts = timestamp_ms
         landmarker.detect_async(mp_image, timestamp_ms)
         h,w,_ = frame.shape
-        cv2.rectangle(frame, (int(x_min * w), int(y_min * h)), (int(x_max * w), int(y_max * h)), (255,0,0))
-        cv2.imshow("captured frame", frame)
+        #cv2.rectangle(frame, (int(ac.x_min * w), int(ac.y_min * h)), (int(ac.x_max * w), int(ac.y_max * h)), (255,0,0))
+        #cv2.imshow("captured frame", frame)
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
